@@ -459,12 +459,17 @@ public:
 
     void checkWindowAssociation() override
     {
+        // reloadLastURL calls goToURL, which checks the association again.
+        if (controllerCreationFailed)
+            return;
+
         if (owner.isShowing())
         {
             if (! hasBrowserBeenCreated() && owner.getPeer() != nullptr)
             {
                 createBrowser();
-                owner.reloadLastURL();
+                if (hasBrowserBeenCreated())
+                    owner.reloadLastURL();
             }
             else
             {
@@ -519,10 +524,10 @@ public:
 
     ~WebView2() override
     {
-        if (webView2ConstructionHelper.webView2BeingCreated == this)
-            webView2ConstructionHelper.webView2BeingCreated = nullptr;
-
         webView2ConstructionHelper.viewsWaitingForCreation.erase (this);
+
+        if (webView2ConstructionHelper.webView2BeingCreated == this)
+            finishControllerCreation();
 
         cancelPendingUpdate();
         removeEventHandlers();
@@ -628,6 +633,7 @@ public:
         using LibraryRef = std::unique_ptr<typename std::pointer_traits<HMODULE>::element_type, decltype (&::FreeLibrary)>;
         LibraryRef loaderHandle {nullptr, &::FreeLibrary};
         ComSmartPtr<ICoreWebView2Environment> environment;
+        Options::WinWebView2::StatusCallback report;
     };
 
     static std::optional<WebViewHandle> createWebViewHandle (const WebBrowserComponent::Options& options)
@@ -636,12 +642,14 @@ public:
                                                                                ICoreWebView2EnvironmentOptions*,
                                                                                ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
 
-        auto dllPath = options.getWinWebView2BackendOptions().getDLLLocation().getFullPathName();
+        const auto backend = options.getWinWebView2BackendOptions();
+        auto dllPath = backend.getDLLLocation().getFullPathName();
 
         if (dllPath.isEmpty())
             dllPath = "WebView2Loader.dll";
 
         WebViewHandle result;
+        result.report = backend.getStatusCallback();
 
         auto* createWebViewEnvironmentWithOptions = [&]() -> CreateWebViewEnvironmentWithOptionsFunc
         {
@@ -659,24 +667,48 @@ public:
         }();
 
         if (createWebViewEnvironmentWithOptions == nullptr)
+        {
+            if (result.report)
+                result.report (Status::restartRequired, "WebView2 loader unavailable");
+
             return {};
+        }
 
         auto webViewOptions = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
 
-        const auto userDataFolder = options.getWinWebView2BackendOptions().getUserDataFolder().getFullPathName();
+        const auto userDataFolder = backend.getUserDataFolder().getFullPathName();
+        auto environment = std::make_shared<ComSmartPtr<ICoreWebView2Environment>>();
 
         auto hr = createWebViewEnvironmentWithOptions (nullptr,
                                                        userDataFolder.isNotEmpty() ? userDataFolder.toWideCharPointer() : nullptr,
                                                        webViewOptions.Get(),
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> (
-                [&result] (HRESULT, ICoreWebView2Environment* env) -> HRESULT
+                [environment, report = result.report] (HRESULT error, ICoreWebView2Environment* env) -> HRESULT
                 {
-                    result.environment = ComSmartPtr (env, IncrementRef::yes);
+                    if (SUCCEEDED (error) && env != nullptr)
+                        *environment = ComSmartPtr (env, IncrementRef::yes);
+                    else if (report)
+                        report (Status::restartRequired, "Environment creation failed HRESULT=0x" + String::toHexString (error));
+
                     return S_OK;
                 }).Get());
 
-        if (! SUCCEEDED (hr))
+        if (FAILED (hr) || *environment == nullptr)
+        {
+            if (result.report)
+                result.report (Status::restartRequired, "Environment unavailable HRESULT=0x" + String::toHexString (hr));
+
             return {};
+        }
+
+        result.environment = std::move (*environment);
+
+        if (result.report)
+        {
+            const auto version = callMethodWithLpwstrResult (result.environment.get(),
+                                                             &ICoreWebView2Environment::get_BrowserVersionString);
+            result.report (Status::diagnostic, "Runtime version=" + version.value_or ("unknown"));
+        }
 
         return result;
     }
@@ -714,6 +746,8 @@ public:
 
 private:
     //==============================================================================
+    using Status = Options::WinWebView2::Status;
+
     WebView2 (WebBrowserComponent& o,
               const WebBrowserComponent::Options& prefs,
               const StringArray& userScriptsIn,
@@ -754,6 +788,47 @@ private:
     {
         if (webView != nullptr)
         {
+            if (const auto report = webViewHandle.report)
+            {
+                const auto hr = webView->add_ProcessFailed (Callback<ICoreWebView2ProcessFailedEventHandler> (
+                    [report] (ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT
+                    {
+                        COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                        args->get_ProcessFailedKind (&kind);
+                        auto message = "ProcessFailed kind=" + String ((int) kind);
+
+                       #if defined (__ICoreWebView2ProcessFailedEventArgs2_INTERFACE_DEFINED__)
+                        ComSmartPtr<ICoreWebView2ProcessFailedEventArgs2> details;
+                        if (SUCCEEDED (args->QueryInterface (details.resetAndGetPointerAddress())))
+                        {
+                            COREWEBVIEW2_PROCESS_FAILED_REASON reason {};
+                            int exitCode {};
+                            if (SUCCEEDED (details->get_Reason (&reason)))
+                                message += " reason=" + String ((int) reason);
+                            if (SUCCEEDED (details->get_ExitCode (&exitCode)))
+                                message += " exitCode=" + String (exitCode);
+                        }
+                       #endif
+
+                        switch (kind)
+                        {
+                            case COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:
+                                report (Status::restartRequired, message + " browser exited"); break;
+                            case COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED:
+                            case COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED:
+                                report (Status::restartRequired, message + " renderer exited"); break;
+                            case COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE:
+                                report (Status::restartRequired, message + " renderer unresponsive"); break;
+                            default:
+                                report (Status::diagnostic, message); break;
+                        }
+                        return S_OK;
+                    }).Get(), &processFailedToken);
+
+                if (FAILED (hr))
+                    report (Status::diagnostic, "ProcessFailed subscription failed HRESULT=0x" + String::toHexString (hr));
+            }
+
             webView->add_NavigationStarting (Callback<ICoreWebView2NavigationStartingEventHandler> (
                 [this] (ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT
                 {
@@ -968,6 +1043,9 @@ private:
     {
         if (webView != nullptr)
         {
+            if (processFailedToken.value != 0)
+                webView->remove_ProcessFailed (processFailedToken);
+
             if (navigationStartingToken.value != 0)
                 webView->remove_NavigationStarting (navigationStartingToken);
 
@@ -1038,8 +1116,36 @@ private:
         }
     }
 
+    void finishControllerCreation()
+    {
+        webView2ConstructionHelper.webView2BeingCreated = nullptr;
+        if (! webView2ConstructionHelper.viewsWaitingForCreation.empty())
+            (*webView2ConstructionHelper.viewsWaitingForCreation.begin())->triggerAsyncUpdate();
+    }
+
+    void controllerFailed (HRESULT error)
+    {
+        finishControllerCreation();
+        // The host may replace the parent HWND while creating the editor.
+        if (error == E_ABORT && ! retriedAbortedCreation && webViewController == nullptr)
+        {
+            retriedAbortedCreation = true;
+            if (webViewHandle.report)
+                webViewHandle.report (Status::diagnostic, "Controller creation aborted. Retrying with current window");
+            triggerAsyncUpdate();
+        }
+        else if (webViewHandle.report)
+        {
+            controllerCreationFailed = true;
+            webViewHandle.report (Status::restartRequired, "Controller creation failed HRESULT=0x" + String::toHexString (error));
+        }
+    }
+
     void createWebView()
     {
+        if (controllerCreationFailed || webView2ConstructionHelper.webView2BeingCreated == this)
+            return;
+
         if (auto* peer = getPeer())
         {
             // We enforce the serial creation of WebView2 instances so that our HWND association
@@ -1055,19 +1161,29 @@ private:
             webView2ConstructionHelper.viewsWaitingForCreation.erase (this);
             webView2ConstructionHelper.webView2BeingCreated = this;
 
-            webViewHandle.environment->CreateCoreWebView2Controller ((HWND) peer->getNativeHandle(),
+            const auto hr = webViewHandle.environment->CreateCoreWebView2Controller ((HWND) peer->getNativeHandle(),
                 Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> (
-                    [weakThis = WeakReference<WebView2> { this }] (HRESULT, ICoreWebView2Controller* controller) -> HRESULT
+                    [weakThis = WeakReference<WebView2> { this }] (HRESULT error, ICoreWebView2Controller* controller) -> HRESULT
                     {
                         if (weakThis != nullptr)
                         {
-                            weakThis->triggerAsyncUpdate();
-                            webView2ConstructionHelper.webView2BeingCreated = nullptr;
+                            if (FAILED (error) || controller == nullptr)
+                            {
+                                weakThis->controllerFailed (error);
+                                return S_OK;
+                            }
 
-                            if (controller != nullptr)
                             {
                                 weakThis->webViewController = ComSmartPtr (controller, IncrementRef::yes);
-                                controller->get_CoreWebView2 (weakThis->webView.resetAndGetPointerAddress());
+                                const auto result = controller->get_CoreWebView2 (weakThis->webView.resetAndGetPointerAddress());
+                                if (FAILED (result) || weakThis->webView == nullptr)
+                                {
+                                    weakThis->controllerFailed (result);
+                                    return S_OK;
+                                }
+
+                                weakThis->triggerAsyncUpdate();
+                                weakThis->finishControllerCreation();
 
                                 auto allUserScripts = weakThis->userScripts;
                                 allUserScripts.insert (0, platformSpecificIntegrationScript);
@@ -1129,13 +1245,12 @@ private:
                                         weakThis->webView->Navigate (weakThis->urlRequest.url.toWideCharPointer());
                                 }
                             }
-
-                            if (! weakThis->webView2ConstructionHelper.viewsWaitingForCreation.empty())
-                                (*weakThis->webView2ConstructionHelper.viewsWaitingForCreation.begin())->triggerAsyncUpdate();
                         }
 
                         return S_OK;
                     }).Get());
+            if (FAILED (hr))
+                controllerFailed (hr);
         }
     }
 
@@ -1204,7 +1319,9 @@ private:
     ComSmartPtr<ICoreWebView2Controller> webViewController;
     ComSmartPtr<ICoreWebView2> webView;
 
-    EventRegistrationToken navigationStartingToken   { 0 },
+    bool controllerCreationFailed = false, retriedAbortedCreation = false;
+    EventRegistrationToken processFailedToken        { 0 },
+                           navigationStartingToken   { 0 },
                            newWindowRequestedToken   { 0 },
                            windowCloseRequestedToken { 0 },
                            navigationCompletedToken  { 0 },

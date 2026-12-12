@@ -217,6 +217,17 @@ public:
             }
 
             //==============================================================================
+            enum class Status { diagnostic, restartRequired };
+            using StatusCallback = std::function<void (Status, const String&)>;
+
+            /** Called during creation and on WebView2 process failures. Defer any
+                destruction of the component until after the callback returns. */
+            [[nodiscard]] WinWebView2 withStatusCallback (StatusCallback callback) const
+            {
+                return withMember (*this, &WinWebView2::statusCallback, std::move (callback));
+            }
+
+            const StatusCallback& getStatusCallback() const noexcept { return statusCallback; }
             File getDLLLocation() const                          { return dllLocation; }
             File getUserDataFolder() const                       { return userDataFolder; }
             bool getIsStatusBarDisabled() const noexcept         { return disableStatusBar; }
@@ -225,6 +236,7 @@ public:
 
         private:
             //==============================================================================
+            StatusCallback statusCallback;
             File dllLocation, userDataFolder;
             bool disableStatusBar = false, disableBuiltInErrorPage = false;
             Colour backgroundColour;
