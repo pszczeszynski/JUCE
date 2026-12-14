@@ -1339,10 +1339,34 @@ public:
         }
     }
 
+    bool usesNativeResizeFrameWithCustomTitleBar() const
+    {
+        return ! hasTitleBar()
+            && parentToAddTo == nullptr
+            && (styleFlags & windowIsResizable) != 0
+            && windowUsesNativeShadow();
+    }
+
+    BorderSize<int> getNativeResizeFrame() const
+    {
+        const auto dpi = GetDpiForWindow (hwnd);
+        const auto padding = GetSystemMetricsForDpi (SM_CXPADDEDBORDER, dpi);
+        const auto horizontal = GetSystemMetricsForDpi (SM_CXFRAME, dpi) + padding;
+        const auto vertical = GetSystemMetricsForDpi (SM_CYFRAME, dpi) + padding;
+        return { vertical, horizontal, vertical, horizontal };
+    }
+
     std::optional<BorderSize<int>> getCustomBorderSize() const
     {
         if (hasTitleBar() || (styleFlags & windowIsTemporary) != 0 || isFullScreen())
             return {};
+
+        if (usesNativeResizeFrameWithCustomTitleBar())
+        {
+            auto frame = getNativeResizeFrame();
+            frame.setTop (0);
+            return frame;
+        }
 
         return BorderSize<int> { 0, 0, 0, 0 };
     }
@@ -3677,6 +3701,29 @@ private:
 
                 if (! hasTitleBar() && (styleFlags & windowIsTemporary) == 0 && parentToAddTo == nullptr)
                 {
+                    if (usesNativeResizeFrameWithCustomTitleBar() && ! isFullScreen())
+                    {
+                        // The custom title bar starts at the top of the window, so its
+                        // resize band must be hit-tested before the caption controls.
+                        const ScopedThreadDPIAwarenessSetter scope { hwnd };
+                        const auto cursor = getPOINTFromLParam (lParam);
+                        const auto frame = getNativeResizeFrame();
+                        RECT bounds{};
+
+                        if (GetWindowRect (h, &bounds)
+                            && bounds.top <= cursor.y && cursor.y <= bounds.top + frame.getTop()
+                            && bounds.left <= cursor.x && cursor.x < bounds.right)
+                        {
+                            if (cursor.x < bounds.left + 2 * frame.getLeft())
+                                return HTTOPLEFT;
+
+                            if (cursor.x >= bounds.right - 2 * frame.getRight())
+                                return HTTOPRIGHT;
+
+                            return HTTOP;
+                        }
+                    }
+
                     if ((styleFlags & windowIsResizable) != 0)
                         if (const auto result = DefWindowProc (h, message, wParam, lParam); HTSIZEFIRST <= result && result <= HTSIZELAST)
                             return result;
@@ -3710,21 +3757,8 @@ private:
                             break;
                     }
 
-                    // For a bordered window, Windows would normally let you resize by hovering just
-                    // outside the client area (over the drop shadow).
-                    // When we disable the border by doing nothing in WM_NCCALCSIZE, the client
-                    // size will match the total window size.
-                    // It seems that, when there's no nonclient area, Windows won't send us
-                    // WM_NCHITTEST when hovering the window shadow.
-                    // We only start getting NCHITTEST messages once the cursor is inside the client
-                    // area.
-                    // The upshot of all this is that we need to emulate the resizable border
-                    // ourselves, but inside the window.
-                    // Other borderless apps (1Password, Spotify, VS Code) seem to do the same thing,
-                    // and if Microsoft's own VS Code doesn't have perfect mouse handling I don't
-                    // think we can be expected to either!
-
-                    if ((styleFlags & windowIsResizable) != 0 && ! isKioskMode())
+                    // Without a native frame, emulate resize handles inside the client area.
+                    if ((styleFlags & windowIsResizable) != 0 && ! usesNativeResizeFrameWithCustomTitleBar() && ! isKioskMode())
                     {
                         const ScopedThreadDPIAwarenessSetter scope { hwnd };
 
@@ -3732,15 +3766,12 @@ private:
                         RECT client{};
                         ::GetWindowRect (h, &client);
 
-                        const auto dpi = GetDpiForWindow (hwnd);
-                        const auto padding = GetSystemMetricsForDpi (SM_CXPADDEDBORDER, dpi);
-                        const auto borderX = GetSystemMetricsForDpi (SM_CXFRAME, dpi) + padding;
-                        const auto borderY = GetSystemMetricsForDpi (SM_CYFRAME, dpi) + padding;
+                        const auto frame = getNativeResizeFrame();
 
-                        const auto left   = cursor.x < client.left + borderX;
-                        const auto right  = client.right - borderX < cursor.x;
-                        const auto top    = cursor.y < client.top + borderY;
-                        const auto bottom = client.bottom - borderY < cursor.y;
+                        const auto left   = cursor.x < client.left + frame.getLeft();
+                        const auto right  = client.right - frame.getRight() < cursor.x;
+                        const auto top    = cursor.y < client.top + frame.getTop();
+                        const auto bottom = client.bottom - frame.getBottom() < cursor.y;
 
                         enum Bits
                         {
@@ -3821,6 +3852,15 @@ private:
 
                     param->top    += padY;
                     param->bottom -= padY;
+                }
+                else if (usesNativeResizeFrameWithCustomTitleBar())
+                {
+                    // Retain the invisible Windows resize frame on the sides and bottom.
+                    // The client extends to the top edge to draw the custom title bar.
+                    const auto frame = getNativeResizeFrame();
+                    param->left += frame.getLeft();
+                    param->right -= frame.getRight();
+                    param->bottom -= frame.getBottom();
                 }
 
                 return 0;
